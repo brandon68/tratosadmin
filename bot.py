@@ -4,6 +4,7 @@ import os
 import sqlite3
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -43,6 +44,7 @@ BOT_TOKEN = env_str("TELEGRAM_BOT_TOKEN")
 WEBHOOK_DOMAIN = env_str("RAILWAY_PUBLIC_DOMAIN").removeprefix("https://").removeprefix("http://")
 WEBHOOK_SECRET = env_str("WEBHOOK_SECRET") or "change_me_secret"
 ALLOWED_CHAT_ID = normalize_chat_id(env_str("ALLOWED_CHAT_ID"))
+DEAL_ROOM_INVITE_LINK = env_str("DEAL_ROOM_INVITE_LINK")
 PORT = int(env_str("PORT", "8080"))
 DB_PATH = env_str("DB_PATH", "/app/data/tratos.db")
 
@@ -65,11 +67,22 @@ def load_admins() -> list[dict[str, Any]]:
 
 
 ADMINS = load_admins()
+ADMIN_IDS = {int(a["id"]) for a in ADMINS if a.get("id")}
 
 
 class DealStates(StatesGroup):
     waiting_counterparty = State()
     waiting_amount = State()
+
+
+def calculate_fee(amount: int) -> tuple[int, str]:
+    """Calcula la comisión según la tabla: $1-599 -> $30, $600-999 -> $50, >= $1000 -> 5%."""
+    if amount < 600:
+        return 30, "Comisión fija"
+    if amount < 1000:
+        return 50, "Comisión fija"
+    fee = round(amount * 0.05)
+    return fee, "Comisión (5%)"
 
 
 def init_db() -> None:
@@ -86,22 +99,50 @@ def init_db() -> None:
                 creator_username TEXT,
                 role TEXT NOT NULL,
                 counterparty TEXT NOT NULL,
+                counterparty_id INTEGER,
                 admin_id INTEGER NOT NULL,
                 admin_name TEXT NOT NULL,
+                amount_mxn INTEGER NOT NULL DEFAULT 0,
+                fee_mxn INTEGER NOT NULL DEFAULT 0,
+                total_mxn INTEGER NOT NULL DEFAULT 0,
                 amount TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'PENDIENTE',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                outcome_note TEXT,
+                closed_by_id INTEGER,
+                room_chat_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                closed_at TIMESTAMP
             )
             """
         )
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(deals)").fetchall()
+        }
+        migrations = {
+            "counterparty_id": "ALTER TABLE deals ADD COLUMN counterparty_id INTEGER",
+            "amount_mxn": "ALTER TABLE deals ADD COLUMN amount_mxn INTEGER NOT NULL DEFAULT 0",
+            "fee_mxn": "ALTER TABLE deals ADD COLUMN fee_mxn INTEGER NOT NULL DEFAULT 0",
+            "total_mxn": "ALTER TABLE deals ADD COLUMN total_mxn INTEGER NOT NULL DEFAULT 0",
+            "outcome_note": "ALTER TABLE deals ADD COLUMN outcome_note TEXT",
+            "closed_by_id": "ALTER TABLE deals ADD COLUMN closed_by_id INTEGER",
+            "room_chat_id": "ALTER TABLE deals ADD COLUMN room_chat_id INTEGER",
+            "closed_at": "ALTER TABLE deals ADD COLUMN closed_at TIMESTAMP",
+        }
+        for col, sql in migrations.items():
+            if col not in existing_cols:
+                conn.execute(sql)
         conn.commit()
+
+
+def is_admin_user(user_id: int | None) -> bool:
+    return user_id is not None and user_id in ADMIN_IDS
 
 
 def is_private_chat(chat_type: str) -> bool:
     return chat_type == "private"
 
 
-def is_info_allowed_chat(message: Message) -> bool:
+def is_group_allowed(message: Message) -> bool:
     if message.chat.type == "private":
         return True
     return ALLOWED_CHAT_ID is not None and message.chat.id == ALLOWED_CHAT_ID
@@ -152,12 +193,123 @@ def counterparty_kb(role: str) -> InlineKeyboardMarkup:
     )
 
 
+def amount_prompt_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Cancelar", callback_data="menu:main")],
+            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+        ]
+    )
+
+
+def confirm_amount_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Confirmar y enviar trato", callback_data="deal:confirm")],
+            [InlineKeyboardButton(text="➡️ Corregir monto", callback_data="deal:edit_amount")],
+            [InlineKeyboardButton(text="❌ Cancelar y volver", callback_data="menu:main")],
+        ]
+    )
+
+
+def sent_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➡️ Ver solicitud", callback_data=f"deal:view:{deal_id}")],
+            [InlineKeyboardButton(text="➡️ Mis tratos", callback_data="deals:mine")],
+            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+        ]
+    )
+
+
+def waiting_participants_kb(deal_id: int, role: str, bot_username: str) -> InlineKeyboardMarkup:
+    target = "vendedor" if role == "buyer" else "comprador"
+    deal_link = f"https://t.me/{bot_username}?start=trato_{deal_id}"
+    share_text = quote(f"Únete al trato #{deal_id} aquí:")
+    share_url = f"https://t.me/share/url?url={quote(deal_link)}&text={share_text}"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if DEAL_ROOM_INVITE_LINK:
+        rows.append([InlineKeyboardButton(text="🟢 Unirme al grupo", url=DEAL_ROOM_INVITE_LINK)])
+    rows.append([InlineKeyboardButton(text=f"➡️ Enviar enlace al {target}", url=share_url)])
+    rows.append([InlineKeyboardButton(text="➡️ Copiar link del trato", url=deal_link)])
+    rows.append([InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def fee_table_text() -> str:
+    return (
+        "💲 <b>Tabla de cobros del administrador seleccionado</b>\n\n"
+        "$1-599 → $30\n"
+        "$600-999 → $50\n"
+        "Desde $1,000 → 5%\n\n"
+        "<b>Ingresa el monto del trato en pesos enteros (ejemplo: 4000).</b>\n"
+        "<i>La comisión indicada se sumará al monto de tu trato.</i>"
+    )
+
+
+def parse_deal_command(text: str) -> tuple[int | None, str]:
+    parts = (text or "").split(maxsplit=2)
+    if len(parts) < 2:
+        return None, ""
+    raw_id = parts[1].lstrip("#").strip()
+    if not raw_id.isdigit():
+        return None, ""
+    note = parts[2].strip() if len(parts) >= 3 else ""
+    return int(raw_id), note
+
+
+async def close_deal(
+    message: Message,
+    outcome: str,
+    command_name: str,
+) -> None:
+    if not message.from_user or not is_admin_user(message.from_user.id):
+        return
+    if not is_group_allowed(message):
+        return
+
+    deal_id, note = parse_deal_command(message.text or "")
+    if deal_id is None:
+        await message.answer(f"Uso: /{command_name} <id_trato> [motivo o comentario]")
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, status, creator_username, counterparty, amount FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+        if not row:
+            await message.answer(f"No existe el trato #{deal_id}.")
+            return
+
+        conn.execute(
+            """
+            UPDATE deals
+            SET status = ?, outcome_note = ?, closed_by_id = ?, closed_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (outcome, note or None, message.from_user.id, deal_id),
+        )
+        conn.commit()
+
+    _, _, creator_u, counterparty, amount = row
+    note_line = f"\n• Nota: {html.escape(note)}" if note else ""
+    await message.answer(
+        f"<b>Trato #{deal_id} cerrado como {outcome}</b>\n"
+        f"• Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
+        f"• Monto: {html.escape(str(amount))}"
+        f"{note_line}",
+        parse_mode="HTML",
+    )
+
+
 dp = Dispatcher(storage=MemoryStorage())
 
 
 @dp.message(Command("info"))
 async def cmd_info(message: Message) -> None:
-    if not is_info_allowed_chat(message):
+    if not is_group_allowed(message):
         return
 
     parts = (message.text or "").split(maxsplit=1)
@@ -172,7 +324,7 @@ async def cmd_info(message: Message) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT id, role, counterparty, creator_username, amount, admin_name, status
+            SELECT id, counterparty, creator_username, amount, admin_name, status, outcome_note
             FROM deals
             WHERE LOWER(REPLACE(COALESCE(creator_username, ''), '@', '')) = ?
                OR LOWER(REPLACE(COALESCE(counterparty, ''), '@', '')) = ?
@@ -188,24 +340,136 @@ async def cmd_info(message: Message) -> None:
         )
         return
 
+    buenos = sum(1 for r in rows if r[5] == "BUENO")
+    malos = sum(1 for r in rows if r[5] == "MAL")
+    pendientes = sum(1 for r in rows if r[5] in ("PENDIENTE", "ACEPTADO"))
+
     lines = [
         f"<b>Historial de {target_safe}</b>",
-        f"Total de tratos: <b>{len(rows)}</b>\n",
+        f"Total: <b>{len(rows)}</b> | Buenos: <b>{buenos}</b> | Malos: <b>{malos}</b> | Activos: <b>{pendientes}</b>\n",
     ]
-    for deal_id, role, counterparty, creator_username, amount, admin_name, status in rows[:10]:
+    for deal_id, counterparty, creator_username, amount, admin_name, status, note in rows[:10]:
+        note_txt = f" ({html.escape(str(note))})" if note else ""
         lines.append(
             f"• <b>#{deal_id}</b> | {html.escape(str(amount))} | "
-            f"Admin: {html.escape(str(admin_name))} | {html.escape(str(status))}"
+            f"<b>{html.escape(str(status))}</b>{note_txt}"
         )
 
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
+@dp.message(Command("bueno"))
+async def cmd_bueno(message: Message) -> None:
+    await close_deal(message, "BUENO", "bueno")
+
+
+@dp.message(Command("mal"))
+async def cmd_mal(message: Message) -> None:
+    await close_deal(message, "MAL", "mal")
+
+
+@dp.message(Command("vincular"))
+async def cmd_vincular(message: Message) -> None:
+    if not message.from_user or not is_admin_user(message.from_user.id):
+        return
+    if message.chat.type == "private":
+        await message.answer("Usa /vincular <id_trato> dentro del grupo del trato.")
+        return
+
+    deal_id, _ = parse_deal_command(message.text or "")
+    if deal_id is None:
+        await message.answer("Uso: /vincular <id_trato>")
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "UPDATE deals SET room_chat_id = ? WHERE id = ?",
+            (message.chat.id, deal_id),
+        )
+        conn.commit()
+    if cur.rowcount == 0:
+        await message.answer(f"No existe el trato #{deal_id}.")
+    else:
+        await message.answer(f"Grupo vinculado al trato #{deal_id}.")
+
+
+@dp.message(Command("pendientes"))
+async def cmd_pendientes(message: Message) -> None:
+    if not message.from_user or not is_admin_user(message.from_user.id):
+        return
+    if not is_group_allowed(message):
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, creator_username, counterparty, amount
+            FROM deals
+            WHERE status IN ('PENDIENTE', 'ACEPTADO')
+            ORDER BY id DESC
+            LIMIT 15
+            """
+        ).fetchall()
+
+    if not rows:
+        await message.answer("No hay tratos pendientes.")
+        return
+
+    lines = ["<b>Tratos pendientes</b>"]
+    for deal_id, creator_u, counterparty, amount in rows:
+        lines.append(
+            f"• #{deal_id}: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))} ({html.escape(str(amount))})"
+        )
+    lines.append("\nCierra con /bueno <id> [nota] o /mal <id> [nota]")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     if not is_private_chat(message.chat.type):
         return
     await state.clear()
+
+    # Deep-link: /start trato_595
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].startswith("trato_"):
+        raw_id = parts[1].replace("trato_", "").strip()
+        if raw_id.isdigit():
+            deal_id = int(raw_id)
+            with sqlite3.connect(DB_PATH) as conn:
+                row = conn.execute(
+                    "SELECT id, creator_id, role, counterparty, amount_mxn, fee_mxn, total_mxn, status FROM deals WHERE id = ?",
+                    (deal_id,),
+                ).fetchone()
+                if row and message.from_user and message.from_user.id != row[1]:
+                    conn.execute(
+                        "UPDATE deals SET counterparty_id = ?, status = 'ACEPTADO' WHERE id = ?",
+                        (message.from_user.id, deal_id),
+                    )
+                    conn.commit()
+                    me = await bot.get_me()
+                    deal_link = f"https://t.me/{me.username}?start=trato_{deal_id}"
+                    kb_rows = []
+                    if DEAL_ROOM_INVITE_LINK:
+                        kb_rows.append([InlineKeyboardButton(text="🟢 Unirme al grupo", url=DEAL_ROOM_INVITE_LINK)])
+                    kb_rows.append([InlineKeyboardButton(text="➡️ Copiar link del trato", url=deal_link)])
+                    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+                    await message.answer(
+                        f"🟢 <b>Trato #{deal_id} aceptado. El grupo ya está listo; entra para continuar.</b>",
+                        reply_markup=kb,
+                        parse_mode="HTML",
+                    )
+                    try:
+                        await bot.send_message(
+                            chat_id=row[1],
+                            text=f"🟢 <b>Trato #{deal_id} aceptado. El grupo ya está listo; entra para continuar.</b>",
+                            reply_markup=kb,
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+                    return
+
     text = (
         "<b>GRUPO TRATOS</b>\n"
         "Registro y mediación de tratos con administradores.\n"
@@ -298,15 +562,6 @@ async def msg_counterparty(message: Message, state: FSMContext) -> None:
     if not is_private_chat(message.chat.type) or not message.text:
         return
     await state.update_data(counterparty=message.text.strip())
-    await state.set_state(DealStates.waiting_amount)
-    await message.answer("Indica el monto o concepto del trato (ej. 500 MXN - Cuenta):")
-
-
-@dp.message(DealStates.waiting_amount)
-async def msg_amount(message: Message, state: FSMContext) -> None:
-    if not is_private_chat(message.chat.type) or not message.text:
-        return
-    await state.update_data(amount=message.text.strip())
     await message.answer(
         "Selecciona al administrador del trato:",
         reply_markup=admins_kb(prefix="deal:admin"),
@@ -319,11 +574,78 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         return
     idx = int(callback.data.split(":")[-1])
-    admin = ADMINS[idx] if 0 <= idx < len(ADMINS) else {"id": 0, "name": "Admin"}
+    admin = ADMINS[idx] if 0 <= idx < len(ADMINS) else {"id": 5504611412, "name": "Juan Perez"}
+    await state.update_data(admin_id=int(admin.get("id", 0)), admin_name=str(admin.get("name", "Admin")))
+    await state.set_state(DealStates.waiting_amount)
+    await callback.message.edit_text(
+        fee_table_text(),
+        reply_markup=amount_prompt_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "deal:edit_amount")
+async def cb_deal_edit_amount(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message or not is_private_chat(callback.message.chat.type):
+        await callback.answer()
+        return
+    await state.set_state(DealStates.waiting_amount)
+    await callback.message.edit_text(
+        fee_table_text(),
+        reply_markup=amount_prompt_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.message(DealStates.waiting_amount)
+async def msg_amount(message: Message, state: FSMContext) -> None:
+    if not is_private_chat(message.chat.type) or not message.text:
+        return
+    raw = message.text.strip().replace("$", "").replace(",", "")
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer("Ingresa solo el monto en pesos enteros positivos (ejemplo: 4000).")
+        return
+
+    amount_mxn = int(raw)
+    fee_mxn, fee_label = calculate_fee(amount_mxn)
+    total_mxn = amount_mxn + fee_mxn
+    await state.update_data(
+        amount_mxn=amount_mxn,
+        fee_mxn=fee_mxn,
+        total_mxn=total_mxn,
+        fee_label=fee_label,
+    )
+    await message.answer(
+        f"💲 <b>Revisa el monto antes de enviar el trato.</b>\n\n"
+        f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
+        f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
+        f"<b>Total a transferir:</b> ${total_mxn:,} MXN",
+        reply_markup=confirm_amount_kb(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "deal:confirm")
+async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message or not is_private_chat(callback.message.chat.type):
+        await callback.answer()
+        return
     data = await state.get_data()
+    if "amount_mxn" not in data:
+        await callback.answer("Primero ingresa el monto.", show_alert=True)
+        return
+
     role = data.get("role", "buyer")
     counterparty = str(data.get("counterparty", "N/A"))
-    amount = str(data.get("amount", "N/A"))
+    admin_id = int(data.get("admin_id", 5504611412))
+    admin_name = str(data.get("admin_name", "Juan Perez"))
+    amount_mxn = int(data["amount_mxn"])
+    fee_mxn = int(data["fee_mxn"])
+    total_mxn = int(data["total_mxn"])
+    fee_label = str(data.get("fee_label", "Comisión fija"))
+    amount_str = f"${amount_mxn:,} MXN (Total ${total_mxn:,} MXN)"
     user = callback.from_user
     creator_label = user.username or user.full_name
 
@@ -332,8 +654,9 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
             """
             INSERT INTO deals (
                 chat_id, creator_id, creator_username, role,
-                counterparty, admin_id, admin_name, amount, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE')
+                counterparty, admin_id, admin_name,
+                amount_mxn, fee_mxn, total_mxn, amount, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE')
             """,
             (
                 callback.message.chat.id,
@@ -341,9 +664,12 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
                 creator_label,
                 role,
                 counterparty,
-                int(admin.get("id", 0)),
-                str(admin.get("name", "Admin")),
-                amount,
+                admin_id,
+                admin_name,
+                amount_mxn,
+                fee_mxn,
+                total_mxn,
+                amount_str,
             ),
         )
         deal_id = cur.lastrowid
@@ -351,13 +677,51 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
 
     await state.clear()
     await callback.message.edit_text(
-        f"<b>Trato #{deal_id} registrado</b>\n"
-        f"• Rol: {'Comprador' if role == 'buyer' else 'Vendedor'}\n"
-        f"• Contraparte: {html.escape(counterparty)}\n"
-        f"• Monto/Concepto: {html.escape(amount)}\n"
-        f"• Admin asignado: {html.escape(str(admin.get('name', 'Admin')))}\n"
-        f"• Estado: PENDIENTE",
-        reply_markup=main_menu_kb(),
+        f"💲 <b>Trato #{deal_id} · Solicitud enviada a {html.escape(counterparty)}.</b> "
+        f"Te avisaré cuando la acepte. Puedes verla en 📋 <b>Mis tratos</b>.\n\n"
+        f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
+        f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
+        f"<b>Total a transferir:</b> ${total_mxn:,} MXN",
+        reply_markup=sent_deal_kb(deal_id),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("deal:view:"))
+async def cb_deal_view(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.message or not is_private_chat(callback.message.chat.type):
+        await callback.answer()
+        return
+    deal_id = int(callback.data.split(":")[-1])
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, role, counterparty, counterparty_id, status FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+    if not row:
+        await callback.answer("Trato no encontrado.", show_alert=True)
+        return
+
+    _, role, counterparty, counterparty_id, status = row
+    me = await bot.get_me()
+    target = "vendedor" if role == "buyer" else "comprador"
+    other_status = "dentro del grupo" if counterparty_id else "pendiente de entrar"
+    buyer_txt = "pendiente de entrar"
+    seller_txt = other_status if role == "buyer" else "pendiente de entrar"
+
+    extra = (
+        f"El {target} aún no inició el bot: compártele el enlace del grupo."
+        if not counterparty_id
+        else f"Estado actual: <b>{html.escape(str(status))}</b>"
+    )
+    await callback.message.edit_text(
+        f"🔎 <b>Trato #{deal_id} · Esperando participantes en el grupo</b>\n\n"
+        f"<b>Comprador:</b> {buyer_txt}\n"
+        f"<b>Vendedor:</b> {seller_txt}\n"
+        f"<b>Administrador:</b> dentro del grupo\n"
+        f"{extra}",
+        reply_markup=waiting_participants_kb(deal_id, role, me.username or ""),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -372,24 +736,24 @@ async def cb_deals_mine(callback: CallbackQuery) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT id, counterparty, amount, admin_name, status
+            SELECT id, counterparty, amount, admin_name, status, outcome_note
             FROM deals
-            WHERE creator_id = ?
+            WHERE creator_id = ? OR counterparty_id = ?
             ORDER BY id DESC
             LIMIT 10
             """,
-            (user_id,),
+            (user_id, user_id),
         ).fetchall()
 
     if not rows:
         text = "<b>Mis tratos</b>\nNo tienes tratos registrados todavía."
     else:
         lines = ["<b>Mis tratos (últimos 10)</b>"]
-        for deal_id, counterparty, amount, admin_name, status in rows:
+        for deal_id, counterparty, amount, admin_name, status, note in rows:
+            note_txt = f" ({html.escape(str(note))})" if note else ""
             lines.append(
                 f"#{deal_id} | {html.escape(str(counterparty))} | "
-                f"{html.escape(str(amount))} | Admin: {html.escape(str(admin_name))} | "
-                f"{html.escape(str(status))}"
+                f"{html.escape(str(amount))} | <b>{html.escape(str(status))}</b>{note_txt}"
             )
         text = "\n".join(lines)
 
