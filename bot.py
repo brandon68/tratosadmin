@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -69,10 +70,13 @@ def load_admins() -> list[dict[str, Any]]:
 ADMINS = load_admins()
 ADMIN_IDS = {int(a["id"]) for a in ADMINS if a.get("id")}
 
+INVITE_LINK_RE = re.compile(r"https?://(?:t\.me|telegram\.me|telegram\.dog)/\S+", re.IGNORECASE)
+
 
 class DealStates(StatesGroup):
     waiting_counterparty = State()
     waiting_amount = State()
+    waiting_room_link = State()
 
 
 def calculate_fee(amount: int) -> tuple[int, str]:
@@ -83,6 +87,11 @@ def calculate_fee(amount: int) -> tuple[int, str]:
         return 50, "Comisión fija"
     fee = round(amount * 0.05)
     return fee, "Comisión (5%)"
+
+
+def extract_invite_link(text: str) -> str | None:
+    match = INVITE_LINK_RE.search((text or "").strip())
+    return match.group(0).rstrip(">).,") if match else None
 
 
 def init_db() -> None:
@@ -117,6 +126,7 @@ def init_db() -> None:
                 total_mxn INTEGER NOT NULL DEFAULT 0,
                 amount TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'PENDIENTE',
+                room_invite_link TEXT,
                 outcome_note TEXT,
                 closed_by_id INTEGER,
                 room_chat_id INTEGER,
@@ -133,6 +143,7 @@ def init_db() -> None:
             "amount_mxn": "ALTER TABLE deals ADD COLUMN amount_mxn INTEGER NOT NULL DEFAULT 0",
             "fee_mxn": "ALTER TABLE deals ADD COLUMN fee_mxn INTEGER NOT NULL DEFAULT 0",
             "total_mxn": "ALTER TABLE deals ADD COLUMN total_mxn INTEGER NOT NULL DEFAULT 0",
+            "room_invite_link": "ALTER TABLE deals ADD COLUMN room_invite_link TEXT",
             "outcome_note": "ALTER TABLE deals ADD COLUMN outcome_note TEXT",
             "closed_by_id": "ALTER TABLE deals ADD COLUMN closed_by_id INTEGER",
             "room_chat_id": "ALTER TABLE deals ADD COLUMN room_chat_id INTEGER",
@@ -273,17 +284,33 @@ def admin_decision_kb(deal_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def waiting_participants_kb(deal_id: int, role: str, bot_username: str) -> InlineKeyboardMarkup:
-    target = "vendedor" if role == "buyer" else "comprador"
-    deal_link = f"https://t.me/{bot_username}?start=trato_{deal_id}"
-    share_text = quote(f"Únete al trato #{deal_id} aquí:")
-    share_url = f"https://t.me/share/url?url={quote(deal_link)}&text={share_text}"
+def cancel_link_kb(deal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Cancelar envío de link", callback_data=f"admin:cancel_link:{deal_id}")],
+        ]
+    )
 
-    rows: list[list[InlineKeyboardButton]] = []
-    if DEAL_ROOM_INVITE_LINK:
-        rows.append([InlineKeyboardButton(text="🟢 Unirme al grupo", url=DEAL_ROOM_INVITE_LINK)])
-    rows.append([InlineKeyboardButton(text=f"➡️ Enviar enlace al {target}", url=share_url)])
-    rows.append([InlineKeyboardButton(text="➡️ Copiar link del trato", url=deal_link)])
+
+def ready_room_kb(
+    deal_id: int,
+    role: str,
+    room_link: str,
+    bot_username: str,
+    include_share: bool = True,
+) -> InlineKeyboardMarkup:
+    target = "vendedor" if role == "buyer" else "comprador"
+    deal_link = f"https://t.me/{bot_username}?start=trato_{deal_id}" if bot_username else room_link
+    share_text = quote(f"Únete al trato #{deal_id} aquí: {room_link}")
+    share_url = f"https://t.me/share/url?url={quote(room_link)}&text={share_text}"
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="🟢 Unirme al grupo", url=room_link)],
+    ]
+    if include_share:
+        rows.append([InlineKeyboardButton(text=f"➡️ Compartir link al {target}", url=share_url)])
+    if bot_username:
+        rows.append([InlineKeyboardButton(text="➡️ Link del trato en bot", url=deal_link)])
     rows.append([InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -393,7 +420,9 @@ async def cmd_info(message: Message) -> None:
 
     buenos = sum(1 for r in rows if r[5] == "BUENO")
     malos = sum(1 for r in rows if r[5] == "MAL")
-    pendientes = sum(1 for r in rows if r[5] in ("PENDIENTE_ADMIN", "PENDIENTE", "ACEPTADO"))
+    pendientes = sum(
+        1 for r in rows if r[5] in ("PENDIENTE_ADMIN", "ESPERANDO_LINK_GRUPO", "PENDIENTE", "ACEPTADO")
+    )
 
     lines = [
         f"<b>Historial de {target_safe}</b>",
@@ -456,7 +485,7 @@ async def cmd_pendientes(message: Message) -> None:
             """
             SELECT id, creator_username, counterparty, amount, status
             FROM deals
-            WHERE status IN ('PENDIENTE_ADMIN', 'PENDIENTE', 'ACEPTADO')
+            WHERE status IN ('PENDIENTE_ADMIN', 'ESPERANDO_LINK_GRUPO', 'PENDIENTE', 'ACEPTADO')
             ORDER BY id DESC
             LIMIT 15
             """
@@ -490,36 +519,30 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
             deal_id = int(raw_id)
             with sqlite3.connect(DB_PATH) as conn:
                 row = conn.execute(
-                    "SELECT id, creator_id, role, counterparty, amount_mxn, fee_mxn, total_mxn, status FROM deals WHERE id = ?",
+                    "SELECT id, creator_id, role, counterparty, room_invite_link, status FROM deals WHERE id = ?",
                     (deal_id,),
                 ).fetchone()
                 if row and message.from_user and message.from_user.id != row[1]:
                     conn.execute(
-                        "UPDATE deals SET counterparty_id = ?, status = 'ACEPTADO' WHERE id = ?",
+                        "UPDATE deals SET counterparty_id = ? WHERE id = ?",
                         (message.from_user.id, deal_id),
                     )
                     conn.commit()
-                    me = await bot.get_me()
-                    deal_link = f"https://t.me/{me.username}?start=trato_{deal_id}"
-                    kb_rows = []
-                    if DEAL_ROOM_INVITE_LINK:
-                        kb_rows.append([InlineKeyboardButton(text="🟢 Unirme al grupo", url=DEAL_ROOM_INVITE_LINK)])
-                    kb_rows.append([InlineKeyboardButton(text="➡️ Copiar link del trato", url=deal_link)])
-                    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
-                    await message.answer(
-                        f"🟢 <b>Trato #{deal_id} aceptado. El grupo ya está listo; entra para continuar.</b>",
-                        reply_markup=kb,
-                        parse_mode="HTML",
-                    )
-                    try:
-                        await bot.send_message(
-                            chat_id=row[1],
-                            text=f"🟢 <b>Trato #{deal_id} aceptado. El grupo ya está listo; entra para continuar.</b>",
+                    room_link = row[4] or DEAL_ROOM_INVITE_LINK
+                    if room_link:
+                        me = await bot.get_me()
+                        kb = ready_room_kb(deal_id, row[2], room_link, me.username or "", include_share=False)
+                        await message.answer(
+                            f"🟢 <b>Trato #{deal_id} · El grupo ya está listo; entra para continuar.</b>",
                             reply_markup=kb,
                             parse_mode="HTML",
                         )
-                    except Exception:
-                        pass
+                    else:
+                        await message.answer(
+                            f"⏳ <b>Trato #{deal_id}</b>\n"
+                            "Ya quedaste registrado como contraparte. El administrador aún está preparando el enlace del grupo.",
+                            parse_mode="HTML",
+                        )
                     return
 
     text = (
@@ -731,7 +754,7 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) 
 
     await callback.message.edit_text(
         f"💲 <b>Trato #{deal_id} · Solicitud enviada al administrador ({html.escape(admin_name)}).</b> "
-        f"Te avisaré cuando la acepte. Puedes verla en 📋 <b>Mis tratos</b>.\n\n"
+        f"Te avisaré cuando la acepte y prepare el grupo. Puedes verla en 📋 <b>Mis tratos</b>.\n\n"
         f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
         f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
         f"<b>Total a transferir:</b> ${total_mxn:,} MXN",
@@ -765,7 +788,7 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) 
 
 
 @dp.callback_query(F.data.startswith("admin:accept:"))
-async def cb_admin_accept(callback: CallbackQuery, bot: Bot) -> None:
+async def cb_admin_accept(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_admin_user(callback.from_user.id):
         await callback.answer("Solo el administrador puede aceptar tratos.", show_alert=True)
         return
@@ -779,53 +802,116 @@ async def cb_admin_accept(callback: CallbackQuery, bot: Bot) -> None:
         if not row:
             await callback.answer("Trato no encontrado.", show_alert=True)
             return
-        if row[4] not in ("PENDIENTE_ADMIN", "PENDIENTE"):
+        if row[4] not in ("PENDIENTE_ADMIN", "PENDIENTE", "ESPERANDO_LINK_GRUPO"):
             await callback.answer(f"Este trato ya está en estado {row[4]}.")
             return
         conn.execute(
-            "UPDATE deals SET status = 'ACEPTADO' WHERE id = ?",
+            "UPDATE deals SET status = 'ESPERANDO_LINK_GRUPO' WHERE id = ?",
             (deal_id,),
         )
         conn.commit()
 
     _, creator_id, role, counterparty, _ = row
-    me = await bot.get_me()
-    kb = waiting_participants_kb(deal_id, role, me.username or "")
+    await state.set_state(DealStates.waiting_room_link)
+    await state.update_data(pending_deal_id=deal_id)
 
+    prompt = (
+        f"✅ <b>Trato #{deal_id} aceptado.</b>\n"
+        f"Partes: {html.escape(str(counterparty))}\n\n"
+        "Crea el grupo y <b>envíame aquí el enlace de invitación</b> (ej. <code>https://t.me/+...</code>).\n"
+        "Hasta que envíes el link no avisaré al comprador ni al vendedor."
+    )
+    if callback.message and is_private_chat(callback.message.chat.type):
+        await callback.message.edit_text(
+            prompt,
+            reply_markup=cancel_link_kb(deal_id),
+            parse_mode="HTML",
+        )
+    else:
+        await callback.message.answer(
+            prompt,
+            reply_markup=cancel_link_kb(deal_id),
+            parse_mode="HTML",
+        )
+    await callback.answer("Envía el enlace del grupo")
+
+
+@dp.callback_query(F.data.startswith("admin:cancel_link:"))
+async def cb_admin_cancel_link(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer("Solo el administrador puede cancelar.", show_alert=True)
+        return
+    deal_id = int(callback.data.split(":")[-1])
+    data = await state.get_data()
+    if data.get("pending_deal_id") == deal_id:
+        await state.clear()
     if callback.message:
         await callback.message.edit_text(
-            f"✅ <b>Trato #{deal_id} aceptado.</b>\n"
-            f"Contraparte: {html.escape(str(counterparty))}\n"
-            "Ya puedes entrar al grupo o compartir el enlace.",
-            reply_markup=kb,
+            f"⏸ <b>Trato #{deal_id}</b> · Envío de enlace pausado. "
+            "Cuando quieras enviarlo, usa /pendientes o vuelve a aceptar.",
             parse_mode="HTML",
         )
+    await callback.answer("Cancelado")
 
-    try:
-        await bot.send_message(
-            chat_id=creator_id,
-            text=(
-                f"🟢 <b>Trato #{deal_id} aceptado por el administrador.</b>\n"
-                "El grupo ya está listo; entra o comparte el enlace para continuar."
-            ),
-            reply_markup=kb,
+
+@dp.message(DealStates.waiting_room_link)
+async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user or not is_admin_user(message.from_user.id):
+        return
+    if not is_private_chat(message.chat.type) or not message.text:
+        return
+
+    data = await state.get_data()
+    deal_id = data.get("pending_deal_id")
+    if not deal_id:
+        await state.clear()
+        return
+
+    room_link = extract_invite_link(message.text)
+    if not room_link:
+        await message.answer(
+            "Envía un enlace válido de Telegram (ejemplo: <code>https://t.me/+abcdef...</code>).",
             parse_mode="HTML",
         )
-    except Exception:
-        pass
+        return
 
-    cp_id = find_user_by_handle(str(counterparty))
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, creator_id, role, counterparty, counterparty_id FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+        if not row:
+            await state.clear()
+            await message.answer(f"No se encontró el trato #{deal_id}.")
+            return
+        conn.execute(
+            "UPDATE deals SET room_invite_link = ?, status = 'ACEPTADO' WHERE id = ?",
+            (room_link, deal_id),
+        )
+        conn.commit()
+
+    _, creator_id, role, counterparty, saved_cp_id = row
+    await state.clear()
+
+    me = await bot.get_me()
+    bot_username = me.username or ""
+    creator_kb = ready_room_kb(deal_id, role, room_link, bot_username, include_share=True)
+    cp_kb = ready_room_kb(deal_id, role, room_link, bot_username, include_share=False)
+
+    # Buscar si la contraparte está registrada en el bot
+    cp_id = saved_cp_id or find_user_by_handle(str(counterparty))
+    sent_to_cp = False
     if cp_id and cp_id != creator_id:
         try:
             await bot.send_message(
                 chat_id=cp_id,
                 text=(
-                    f"🔔 <b>Tienes una solicitud de trato #{deal_id}</b>\n"
-                    "El administrador ya aceptó mediar el trato. Entra al enlace para unirte:"
+                    f"🟢 <b>Trato #{deal_id} · El grupo ya está listo; entra para continuar.</b>"
                 ),
-                reply_markup=kb,
+                reply_markup=cp_kb,
                 parse_mode="HTML",
             )
+            sent_to_cp = True
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute(
                     "UPDATE deals SET counterparty_id = ? WHERE id = ?",
@@ -833,13 +919,46 @@ async def cb_admin_accept(callback: CallbackQuery, bot: Bot) -> None:
                 )
                 conn.commit()
         except Exception:
-            pass
+            sent_to_cp = False
 
-    await callback.answer("Trato aceptado")
+    # Avisar al creador con estado de registro/envío de la contraparte
+    target = "vendedor" if role == "buyer" else "comprador"
+    if sent_to_cp:
+        cp_notice = (
+            f"✅ <b>Contraparte registrada:</b> {html.escape(str(counterparty))} está registrado en el bot "
+            "y ya le envié el enlace del grupo."
+        )
+    else:
+        cp_notice = (
+            f"⚠️ <b>Contraparte no registrada o sin chat activo:</b> {html.escape(str(counterparty))} "
+            f"no recibió mensaje automático. Compártele tú el enlace del {target} con los botones de abajo."
+        )
+
+    try:
+        await bot.send_message(
+            chat_id=creator_id,
+            text=(
+                f"🟢 <b>Trato #{deal_id} · El grupo ya está listo; entra para continuar.</b>\n\n"
+                f"{cp_notice}"
+            ),
+            reply_markup=creator_kb,
+            parse_mode="HTML",
+        )
+        sent_to_creator = True
+    except Exception:
+        sent_to_creator = False
+
+    await message.answer(
+        f"✅ <b>Enlace guardado para el trato #{deal_id}.</b>\n"
+        f"• Creador notificado: {'Sí' if sent_to_creator else 'No (no inició el bot)'}\n"
+        f"• Contraparte ({html.escape(str(counterparty))}) notificada: {'Sí' if sent_to_cp else 'No (compártele el link)'}",
+        reply_markup=creator_kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data.startswith("admin:reject:"))
-async def cb_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
+async def cb_admin_reject(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not callback.from_user or not is_admin_user(callback.from_user.id):
         await callback.answer("Solo el administrador puede rechazar tratos.", show_alert=True)
         return
@@ -853,7 +972,7 @@ async def cb_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
         if not row:
             await callback.answer("Trato no encontrado.", show_alert=True)
             return
-        if row[2] not in ("PENDIENTE_ADMIN", "PENDIENTE"):
+        if row[2] not in ("PENDIENTE_ADMIN", "PENDIENTE", "ESPERANDO_LINK_GRUPO"):
             await callback.answer(f"Este trato ya está en estado {row[2]}.")
             return
         conn.execute(
@@ -861,6 +980,10 @@ async def cb_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
             (deal_id,),
         )
         conn.commit()
+
+    data = await state.get_data()
+    if data.get("pending_deal_id") == deal_id:
+        await state.clear()
 
     _, creator_id, _ = row
     if callback.message:
@@ -889,34 +1012,38 @@ async def cb_deal_view(callback: CallbackQuery, bot: Bot) -> None:
     deal_id = int(callback.data.split(":")[-1])
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute(
-            "SELECT id, role, counterparty, counterparty_id, status FROM deals WHERE id = ?",
+            "SELECT id, role, counterparty, counterparty_id, status, room_invite_link FROM deals WHERE id = ?",
             (deal_id,),
         ).fetchone()
     if not row:
         await callback.answer("Trato no encontrado.", show_alert=True)
         return
 
-    _, role, counterparty, counterparty_id, status = row
+    _, role, counterparty, counterparty_id, status, room_invite_link = row
     me = await bot.get_me()
-    target = "vendedor" if role == "buyer" else "comprador"
-    other_status = "dentro del grupo" if counterparty_id else "pendiente de entrar"
-    buyer_txt = "pendiente de entrar"
-    seller_txt = other_status if role == "buyer" else "pendiente de entrar"
+    bot_username = me.username or ""
+    effective_link = room_invite_link or DEAL_ROOM_INVITE_LINK
 
-    extra = (
-        f"El {target} aún no inició el bot: compártele el enlace del grupo."
-        if not counterparty_id
-        else f"Estado actual: <b>{html.escape(str(status))}</b>"
-    )
-    await callback.message.edit_text(
-        f"🔎 <b>Trato #{deal_id} · Esperando participantes en el grupo</b>\n\n"
-        f"<b>Comprador:</b> {buyer_txt}\n"
-        f"<b>Vendedor:</b> {seller_txt}\n"
-        f"<b>Administrador:</b> dentro del grupo\n"
-        f"{extra}",
-        reply_markup=waiting_participants_kb(deal_id, role, me.username or ""),
-        parse_mode="HTML",
-    )
+    if effective_link:
+        kb = ready_room_kb(deal_id, role, effective_link, bot_username, include_share=True)
+        await callback.message.edit_text(
+            f"🟢 <b>Trato #{deal_id} · Grupo listo</b>\n\n"
+            f"<b>Estado:</b> {html.escape(str(status))}\n"
+            f"<b>Contraparte:</b> {html.escape(str(counterparty))}",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    else:
+        await callback.message.edit_text(
+            f"⏳ <b>Trato #{deal_id}</b>\n\n"
+            f"<b>Estado:</b> {html.escape(str(status))}\n"
+            f"<b>Contraparte:</b> {html.escape(str(counterparty))}\n"
+            "Esperando que el administrador envíe el enlace del grupo.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")]]
+            ),
+            parse_mode="HTML",
+        )
     await callback.answer()
 
 
