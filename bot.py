@@ -77,6 +77,7 @@ class DealStates(StatesGroup):
     waiting_counterparty = State()
     waiting_amount = State()
     waiting_room_link = State()
+    waiting_rating_note = State()
 
 
 def calculate_fee(amount: int) -> tuple[int, str]:
@@ -313,6 +314,35 @@ def ready_room_kb(
         rows.append([InlineKeyboardButton(text="➡️ Link del trato en bot", url=deal_link)])
     rows.append([InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_room_kb(deal_id: int, role: str, room_link: str, bot_username: str) -> InlineKeyboardMarkup:
+    kb = ready_room_kb(deal_id, role, room_link, bot_username, include_share=True)
+    kb.inline_keyboard.insert(
+        0,
+        [InlineKeyboardButton(text="⭐ Calificar trato", callback_data=f"deal:rate:{deal_id}")],
+    )
+    return kb
+
+
+def rate_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="👍 Bueno", callback_data=f"deal:rate_set:{deal_id}:BUENO"),
+                InlineKeyboardButton(text="👎 Malo", callback_data=f"deal:rate_set:{deal_id}:MAL"),
+            ],
+            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+        ]
+    )
+
+
+def rating_note_kb(deal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Omitir nota", callback_data=f"deal:rate_skip:{deal_id}")],
+        ]
+    )
 
 
 def fee_table_text() -> str:
@@ -897,8 +927,8 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
     bot_username = me.username or ""
     creator_kb = ready_room_kb(deal_id, role, room_link, bot_username, include_share=True)
     cp_kb = ready_room_kb(deal_id, role, room_link, bot_username, include_share=False)
+    admin_kb = admin_room_kb(deal_id, role, room_link, bot_username)
 
-    # Buscar si la contraparte está registrada en el bot
     cp_id = saved_cp_id or find_user_by_handle(str(counterparty))
     sent_to_cp = False
     if cp_id and cp_id != creator_id:
@@ -921,7 +951,6 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
         except Exception:
             sent_to_cp = False
 
-    # Avisar al creador con estado de registro/envío de la contraparte
     target = "vendedor" if role == "buyer" else "comprador"
     if sent_to_cp:
         cp_notice = (
@@ -952,7 +981,117 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
         f"✅ <b>Enlace guardado para el trato #{deal_id}.</b>\n"
         f"• Creador notificado: {'Sí' if sent_to_creator else 'No (no inició el bot)'}\n"
         f"• Contraparte ({html.escape(str(counterparty))}) notificada: {'Sí' if sent_to_cp else 'No (compártele el link)'}",
-        reply_markup=creator_kb,
+        reply_markup=admin_kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data.startswith("deal:rate:"))
+async def cb_deal_rate(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer("Solo el administrador puede calificar este trato.", show_alert=True)
+        return
+    deal_id = int(callback.data.split(":")[-1])
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, creator_username, counterparty, amount, status FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+    if not row:
+        await callback.answer("Trato no encontrado.", show_alert=True)
+        return
+
+    _, creator_u, counterparty, amount, status = row
+    text = (
+        f"⭐ <b>Calificar Trato #{deal_id}</b>\n"
+        f"• Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
+        f"• Monto: {html.escape(str(amount))}\n"
+        f"• Estado actual: <b>{html.escape(str(status))}</b>\n\n"
+        "Elige cómo cerró este trato:"
+    )
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=rate_deal_kb(deal_id), parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("deal:rate_set:"))
+async def cb_deal_rate_set(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer("Solo el administrador puede calificar este trato.", show_alert=True)
+        return
+    _, _, raw_id, outcome = callback.data.split(":")
+    deal_id = int(raw_id)
+    outcome = "BUENO" if outcome == "BUENO" else "MAL"
+
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            UPDATE deals
+            SET status = ?, closed_by_id = ?, closed_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (outcome, callback.from_user.id, deal_id),
+        )
+        conn.commit()
+    if cur.rowcount == 0:
+        await callback.answer("Trato no encontrado.", show_alert=True)
+        return
+
+    await state.set_state(DealStates.waiting_rating_note)
+    await state.update_data(rating_deal_id=deal_id, rating_outcome=outcome)
+
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ <b>Trato #{deal_id} marcado como {outcome}.</b>\n"
+            "Escribe una nota corta para el historial (ej. <i>entrega ok</i>) o pulsa <b>Omitir nota</b>.",
+            reply_markup=rating_note_kb(deal_id),
+            parse_mode="HTML",
+        )
+    await callback.answer("Calificación guardada")
+
+
+@dp.callback_query(F.data.startswith("deal:rate_skip:"))
+async def cb_deal_rate_skip(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer()
+        return
+    deal_id = int(callback.data.split(":")[-1])
+    await state.clear()
+    if callback.message:
+        await callback.message.edit_text(
+            f"📌 <b>Trato #{deal_id} guardado en el historial sin nota.</b>",
+            reply_markup=main_menu_kb(),
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+
+@dp.message(DealStates.waiting_rating_note)
+async def msg_rating_note(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_admin_user(message.from_user.id):
+        return
+    if not is_private_chat(message.chat.type) or not message.text:
+        return
+    data = await state.get_data()
+    deal_id = data.get("rating_deal_id")
+    outcome = data.get("rating_outcome", "BUENO")
+    note = message.text.strip()
+    await state.clear()
+
+    if not deal_id:
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE deals SET outcome_note = ? WHERE id = ?",
+            (note, int(deal_id)),
+        )
+        conn.commit()
+
+    await message.answer(
+        f"📌 <b>Trato #{deal_id} ({outcome}) actualizado en el historial.</b>\n"
+        f"Nota: {html.escape(note)}",
+        reply_markup=main_menu_kb(),
         parse_mode="HTML",
     )
 
@@ -1025,7 +1164,12 @@ async def cb_deal_view(callback: CallbackQuery, bot: Bot) -> None:
     effective_link = room_invite_link or DEAL_ROOM_INVITE_LINK
 
     if effective_link:
-        kb = ready_room_kb(deal_id, role, effective_link, bot_username, include_share=True)
+        is_adm = callback.from_user and is_admin_user(callback.from_user.id)
+        kb = (
+            admin_room_kb(deal_id, role, effective_link, bot_username)
+            if is_adm
+            else ready_room_kb(deal_id, role, effective_link, bot_username, include_share=True)
+        )
         await callback.message.edit_text(
             f"🟢 <b>Trato #{deal_id} · Grupo listo</b>\n\n"
             f"<b>Estado:</b> {html.escape(str(status))}\n"
