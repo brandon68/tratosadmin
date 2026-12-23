@@ -1,11 +1,13 @@
+import html
 import json
 import os
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -42,12 +44,10 @@ WEBHOOK_DOMAIN = env_str("RAILWAY_PUBLIC_DOMAIN").removeprefix("https://").remov
 WEBHOOK_SECRET = env_str("WEBHOOK_SECRET") or "change_me_secret"
 ALLOWED_CHAT_ID = normalize_chat_id(env_str("ALLOWED_CHAT_ID"))
 PORT = int(env_str("PORT", "8080"))
-DB_PATH = env_str("DB_PATH", "tratos.db")
+DB_PATH = env_str("DB_PATH", "/app/data/tratos.db")
 
-# Configura tus administradores iniciales por JSON en ADMIN_IDS_JSON, ej:
-# [{"id": 123456, "name": "Admin 1", "username": "admin1"}]
 DEFAULT_ADMINS = [
-    {"id": 0, "name": "Admin Principal", "username": "admin_principal"},
+    {"id": 5504611412, "name": "Juan Perez", "username": "juanper33z"},
 ]
 
 
@@ -73,7 +73,10 @@ class DealStates(StatesGroup):
 
 
 def init_db() -> None:
-    with sqlite3.connect(DB_PATH) as conn:
+    db_file = Path(DB_PATH)
+    if db_file.parent and str(db_file.parent) != ".":
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(db_file)) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS deals (
@@ -94,10 +97,14 @@ def init_db() -> None:
         conn.commit()
 
 
-def is_allowed_chat(chat_id: int) -> bool:
-    if ALLOWED_CHAT_ID is None:
+def is_private_chat(chat_type: str) -> bool:
+    return chat_type == "private"
+
+
+def is_info_allowed_chat(message: Message) -> bool:
+    if message.chat.type == "private":
         return True
-    return chat_id == ALLOWED_CHAT_ID
+    return ALLOWED_CHAT_ID is not None and message.chat.id == ALLOWED_CHAT_ID
 
 
 def main_menu_kb() -> InlineKeyboardMarkup:
@@ -110,7 +117,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     )
 
 
-def admins_kb(prefix: str = "admins:view") -> InlineKeyboardMarkup:
+def admins_kb(prefix: str = "admins:info") -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for idx, admin in enumerate(ADMINS):
         label = admin.get("name") or f"Admin {idx + 1}"
@@ -148,11 +155,57 @@ def counterparty_kb(role: str) -> InlineKeyboardMarkup:
 dp = Dispatcher(storage=MemoryStorage())
 
 
+@dp.message(Command("info"))
+async def cmd_info(message: Message) -> None:
+    if not is_info_allowed_chat(message):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Uso: /info @usuario")
+        return
+
+    target = parts[1].strip()
+    target_clean = target.lstrip("@").lower()
+    target_safe = html.escape(target)
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, role, counterparty, creator_username, amount, admin_name, status
+            FROM deals
+            WHERE LOWER(REPLACE(COALESCE(creator_username, ''), '@', '')) = ?
+               OR LOWER(REPLACE(COALESCE(counterparty, ''), '@', '')) = ?
+            ORDER BY id DESC
+            """,
+            (target_clean, target_clean),
+        ).fetchall()
+
+    if not rows:
+        await message.answer(
+            f"<b>Historial de {target_safe}</b>\nSin tratos registrados todavía.",
+            parse_mode="HTML",
+        )
+        return
+
+    lines = [
+        f"<b>Historial de {target_safe}</b>",
+        f"Total de tratos: <b>{len(rows)}</b>\n",
+    ]
+    for deal_id, role, counterparty, creator_username, amount, admin_name, status in rows[:10]:
+        lines.append(
+            f"• <b>#{deal_id}</b> | {html.escape(str(amount))} | "
+            f"Admin: {html.escape(str(admin_name))} | {html.escape(str(status))}"
+        )
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    if not is_allowed_chat(message.chat.id):
+    if not is_private_chat(message.chat.type):
         return
+    await state.clear()
     text = (
         "<b>GRUPO TRATOS</b>\n"
         "Registro y mediación de tratos con administradores.\n"
@@ -163,10 +216,10 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "menu:main")
 async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
+    await state.clear()
     await callback.message.edit_text(
         "<b>GRUPO TRATOS</b>\nSelecciona una opción:",
         reply_markup=main_menu_kb(),
@@ -177,13 +230,13 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "admins:list")
 async def cb_admins_list(callback: CallbackQuery) -> None:
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
     lines = ["<b>Administradores disponibles</b>"]
     for admin in ADMINS:
         uname = f" (@{admin['username']})" if admin.get("username") else ""
-        lines.append(f"• {admin.get('name', 'Admin')}{uname}")
+        lines.append(f"• {html.escape(str(admin.get('name', 'Admin')))}{html.escape(uname)}")
     await callback.message.edit_text(
         "\n".join(lines),
         reply_markup=admins_kb(prefix="admins:info"),
@@ -194,14 +247,15 @@ async def cb_admins_list(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("admins:info:"))
 async def cb_admin_info(callback: CallbackQuery) -> None:
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
     idx = int(callback.data.split(":")[-1])
     admin = ADMINS[idx] if 0 <= idx < len(ADMINS) else {}
     uname = f"@{admin['username']}" if admin.get("username") else "Sin @usuario"
     await callback.message.edit_text(
-        f"<b>Administrador:</b> {admin.get('name', 'Admin')}\n<b>Usuario:</b> {uname}",
+        f"<b>Administrador:</b> {html.escape(str(admin.get('name', 'Admin')))}\n"
+        f"<b>Usuario:</b> {html.escape(uname)}",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="Volver", callback_data="admins:list")]]
         ),
@@ -212,10 +266,10 @@ async def cb_admin_info(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "deal:new")
 async def cb_deal_new(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
+    await state.clear()
     await callback.message.edit_text(
         "¿Eres comprador o vendedor en este trato?",
         reply_markup=role_kb(),
@@ -225,7 +279,7 @@ async def cb_deal_new(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data.startswith("deal:role:"))
 async def cb_deal_role(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
     role = callback.data.split(":")[-1]
@@ -241,19 +295,17 @@ async def cb_deal_role(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.message(DealStates.waiting_counterparty)
 async def msg_counterparty(message: Message, state: FSMContext) -> None:
-    if not is_allowed_chat(message.chat.id) or not message.text:
+    if not is_private_chat(message.chat.type) or not message.text:
         return
-    counterparty = message.text.strip()
-    await state.update_data(counterparty=counterparty)
+    await state.update_data(counterparty=message.text.strip())
     await state.set_state(DealStates.waiting_amount)
     await message.answer("Indica el monto o concepto del trato (ej. 500 MXN - Cuenta):")
 
 
 @dp.message(DealStates.waiting_amount)
 async def msg_amount(message: Message, state: FSMContext) -> None:
-    if not is_allowed_chat(message.chat.id) or not message.text:
+    if not is_private_chat(message.chat.type) or not message.text:
         return
-    data = await state.get_data()
     await state.update_data(amount=message.text.strip())
     await message.answer(
         "Selecciona al administrador del trato:",
@@ -263,16 +315,17 @@ async def msg_amount(message: Message, state: FSMContext) -> None:
 
 @dp.callback_query(F.data.startswith("deal:admin:"))
 async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
     idx = int(callback.data.split(":")[-1])
     admin = ADMINS[idx] if 0 <= idx < len(ADMINS) else {"id": 0, "name": "Admin"}
     data = await state.get_data()
     role = data.get("role", "buyer")
-    counterparty = data.get("counterparty", "N/A")
-    amount = data.get("amount", "N/A")
+    counterparty = str(data.get("counterparty", "N/A"))
+    amount = str(data.get("amount", "N/A"))
     user = callback.from_user
+    creator_label = user.username or user.full_name
 
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
@@ -285,7 +338,7 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
             (
                 callback.message.chat.id,
                 user.id,
-                user.username or user.full_name,
+                creator_label,
                 role,
                 counterparty,
                 int(admin.get("id", 0)),
@@ -300,9 +353,9 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.edit_text(
         f"<b>Trato #{deal_id} registrado</b>\n"
         f"• Rol: {'Comprador' if role == 'buyer' else 'Vendedor'}\n"
-        f"• Contraparte: {counterparty}\n"
-        f"• Monto/Concepto: {amount}\n"
-        f"• Admin asignado: {admin.get('name', 'Admin')}\n"
+        f"• Contraparte: {html.escape(counterparty)}\n"
+        f"• Monto/Concepto: {html.escape(amount)}\n"
+        f"• Admin asignado: {html.escape(str(admin.get('name', 'Admin')))}\n"
         f"• Estado: PENDIENTE",
         reply_markup=main_menu_kb(),
         parse_mode="HTML",
@@ -312,7 +365,7 @@ async def cb_deal_admin(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.callback_query(F.data == "deals:mine")
 async def cb_deals_mine(callback: CallbackQuery) -> None:
-    if not callback.message or not is_allowed_chat(callback.message.chat.id):
+    if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
     user_id = callback.from_user.id
@@ -333,7 +386,11 @@ async def cb_deals_mine(callback: CallbackQuery) -> None:
     else:
         lines = ["<b>Mis tratos (últimos 10)</b>"]
         for deal_id, counterparty, amount, admin_name, status in rows:
-            lines.append(f"#{deal_id} | {counterparty} | {amount} | Admin: {admin_name} | {status}")
+            lines.append(
+                f"#{deal_id} | {html.escape(str(counterparty))} | "
+                f"{html.escape(str(amount))} | Admin: {html.escape(str(admin_name))} | "
+                f"{html.escape(str(status))}"
+            )
         text = "\n".join(lines)
 
     await callback.message.edit_text(
