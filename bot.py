@@ -92,6 +92,16 @@ def init_db() -> None:
     with sqlite3.connect(str(db_file)) as conn:
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS deals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
@@ -132,6 +142,36 @@ def init_db() -> None:
             if col not in existing_cols:
                 conn.execute(sql)
         conn.commit()
+
+
+def register_user(user) -> None:
+    if not user:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, full_name, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (user.id, (user.username or "").lower(), user.full_name or ""),
+        )
+        conn.commit()
+
+
+def find_user_by_handle(handle: str) -> int | None:
+    clean = handle.strip().lstrip("@").lower()
+    if clean.isdigit():
+        return int(clean)
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT user_id FROM users WHERE username = ? LIMIT 1",
+            (clean,),
+        ).fetchone()
+    return int(row[0]) if row else None
 
 
 def is_admin_user(user_id: int | None) -> bool:
@@ -440,6 +480,7 @@ async def cmd_pendientes(message: Message) -> None:
 async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     if not is_private_chat(message.chat.type):
         return
+    register_user(message.from_user)
     await state.clear()
 
     parts = (message.text or "").split(maxsplit=1)
@@ -772,6 +813,27 @@ async def cb_admin_accept(callback: CallbackQuery, bot: Bot) -> None:
         )
     except Exception:
         pass
+
+    cp_id = find_user_by_handle(str(counterparty))
+    if cp_id and cp_id != creator_id:
+        try:
+            await bot.send_message(
+                chat_id=cp_id,
+                text=(
+                    f"🔔 <b>Tienes una solicitud de trato #{deal_id}</b>\n"
+                    "El administrador ya aceptó mediar el trato. Entra al enlace para unirte:"
+                ),
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    "UPDATE deals SET counterparty_id = ? WHERE id = ?",
+                    (cp_id, deal_id),
+                )
+                conn.commit()
+        except Exception:
+            pass
 
     await callback.answer("Trato aceptado")
 
