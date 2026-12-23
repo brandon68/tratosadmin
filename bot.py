@@ -222,6 +222,17 @@ def sent_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def admin_decision_kb(deal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Aceptar trato", callback_data=f"admin:accept:{deal_id}"),
+                InlineKeyboardButton(text="❌ Rechazar trato", callback_data=f"admin:reject:{deal_id}"),
+            ],
+        ]
+    )
+
+
 def waiting_participants_kb(deal_id: int, role: str, bot_username: str) -> InlineKeyboardMarkup:
     target = "vendedor" if role == "buyer" else "comprador"
     deal_link = f"https://t.me/{bot_username}?start=trato_{deal_id}"
@@ -342,7 +353,7 @@ async def cmd_info(message: Message) -> None:
 
     buenos = sum(1 for r in rows if r[5] == "BUENO")
     malos = sum(1 for r in rows if r[5] == "MAL")
-    pendientes = sum(1 for r in rows if r[5] in ("PENDIENTE", "ACEPTADO"))
+    pendientes = sum(1 for r in rows if r[5] in ("PENDIENTE_ADMIN", "PENDIENTE", "ACEPTADO"))
 
     lines = [
         f"<b>Historial de {target_safe}</b>",
@@ -403,9 +414,9 @@ async def cmd_pendientes(message: Message) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             """
-            SELECT id, creator_username, counterparty, amount
+            SELECT id, creator_username, counterparty, amount, status
             FROM deals
-            WHERE status IN ('PENDIENTE', 'ACEPTADO')
+            WHERE status IN ('PENDIENTE_ADMIN', 'PENDIENTE', 'ACEPTADO')
             ORDER BY id DESC
             LIMIT 15
             """
@@ -416,9 +427,10 @@ async def cmd_pendientes(message: Message) -> None:
         return
 
     lines = ["<b>Tratos pendientes</b>"]
-    for deal_id, creator_u, counterparty, amount in rows:
+    for deal_id, creator_u, counterparty, amount, status in rows:
         lines.append(
-            f"• #{deal_id}: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))} ({html.escape(str(amount))})"
+            f"• #{deal_id}: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))} "
+            f"({html.escape(str(amount))}) [{html.escape(str(status))}]"
         )
     lines.append("\nCierra con /bueno <id> [nota] o /mal <id> [nota]")
     await message.answer("\n".join(lines), parse_mode="HTML")
@@ -430,7 +442,6 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     await state.clear()
 
-    # Deep-link: /start trato_595
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) == 2 and parts[1].startswith("trato_"):
         raw_id = parts[1].replace("trato_", "").strip()
@@ -628,7 +639,7 @@ async def msg_amount(message: Message, state: FSMContext) -> None:
 
 
 @dp.callback_query(F.data == "deal:confirm")
-async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
@@ -656,7 +667,7 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext) -> None:
                 chat_id, creator_id, creator_username, role,
                 counterparty, admin_id, admin_name,
                 amount_mxn, fee_mxn, total_mxn, amount, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE_ADMIN')
             """,
             (
                 callback.message.chat.id,
@@ -676,8 +687,9 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext) -> None:
         conn.commit()
 
     await state.clear()
+
     await callback.message.edit_text(
-        f"💲 <b>Trato #{deal_id} · Solicitud enviada a {html.escape(counterparty)}.</b> "
+        f"💲 <b>Trato #{deal_id} · Solicitud enviada al administrador ({html.escape(admin_name)}).</b> "
         f"Te avisaré cuando la acepte. Puedes verla en 📋 <b>Mis tratos</b>.\n\n"
         f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
         f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
@@ -685,7 +697,126 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext) -> None:
         reply_markup=sent_deal_kb(deal_id),
         parse_mode="HTML",
     )
+
+    role_txt = "Comprador" if role == "buyer" else "Vendedor"
+    try:
+        await bot.send_message(
+            chat_id=admin_id,
+            text=(
+                f"🔔 <b>Nueva solicitud de trato #{deal_id}</b>\n\n"
+                f"• <b>Solicitante:</b> {html.escape(str(creator_label))} ({role_txt})\n"
+                f"• <b>Contraparte:</b> {html.escape(counterparty)}\n"
+                f"• <b>Importe:</b> ${amount_mxn:,} MXN\n"
+                f"• <b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
+                f"• <b>Total a transferir:</b> ${total_mxn:,} MXN"
+            ),
+            reply_markup=admin_decision_kb(deal_id),
+            parse_mode="HTML",
+        )
+    except Exception:
+        await callback.message.answer(
+            f"⚠️ No se pudo notificar al administrador ({html.escape(admin_name)}). "
+            "Asegúrate de que haya iniciado el bot en privado.",
+            parse_mode="HTML",
+        )
+
     await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:accept:"))
+async def cb_admin_accept(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer("Solo el administrador puede aceptar tratos.", show_alert=True)
+        return
+
+    deal_id = int(callback.data.split(":")[-1])
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, creator_id, role, counterparty, status FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+        if not row:
+            await callback.answer("Trato no encontrado.", show_alert=True)
+            return
+        if row[4] not in ("PENDIENTE_ADMIN", "PENDIENTE"):
+            await callback.answer(f"Este trato ya está en estado {row[4]}.")
+            return
+        conn.execute(
+            "UPDATE deals SET status = 'ACEPTADO' WHERE id = ?",
+            (deal_id,),
+        )
+        conn.commit()
+
+    _, creator_id, role, counterparty, _ = row
+    me = await bot.get_me()
+    kb = waiting_participants_kb(deal_id, role, me.username or "")
+
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ <b>Trato #{deal_id} aceptado.</b>\n"
+            f"Contraparte: {html.escape(str(counterparty))}\n"
+            "Ya puedes entrar al grupo o compartir el enlace.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+
+    try:
+        await bot.send_message(
+            chat_id=creator_id,
+            text=(
+                f"🟢 <b>Trato #{deal_id} aceptado por el administrador.</b>\n"
+                "El grupo ya está listo; entra o comparte el enlace para continuar."
+            ),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await callback.answer("Trato aceptado")
+
+
+@dp.callback_query(F.data.startswith("admin:reject:"))
+async def cb_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
+    if not callback.from_user or not is_admin_user(callback.from_user.id):
+        await callback.answer("Solo el administrador puede rechazar tratos.", show_alert=True)
+        return
+
+    deal_id = int(callback.data.split(":")[-1])
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT id, creator_id, status FROM deals WHERE id = ?",
+            (deal_id,),
+        ).fetchone()
+        if not row:
+            await callback.answer("Trato no encontrado.", show_alert=True)
+            return
+        if row[2] not in ("PENDIENTE_ADMIN", "PENDIENTE"):
+            await callback.answer(f"Este trato ya está en estado {row[2]}.")
+            return
+        conn.execute(
+            "UPDATE deals SET status = 'RECHAZADO' WHERE id = ?",
+            (deal_id,),
+        )
+        conn.commit()
+
+    _, creator_id, _ = row
+    if callback.message:
+        await callback.message.edit_text(f"❌ <b>Trato #{deal_id} rechazado.</b>", parse_mode="HTML")
+
+    try:
+        await bot.send_message(
+            chat_id=creator_id,
+            text=(
+                f"❌ <b>Trato #{deal_id} rechazado por el administrador.</b>\n"
+                "Puedes verificar los datos e intentarlo de nuevo."
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await callback.answer("Trato rechazado")
 
 
 @dp.callback_query(F.data.startswith("deal:view:"))
