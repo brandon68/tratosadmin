@@ -14,13 +14,18 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQuery,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
@@ -200,12 +205,20 @@ def is_group_allowed(message: Message) -> bool:
     return ALLOWED_CHAT_ID is not None and message.chat.id == ALLOWED_CHAT_ID
 
 
+def sticky_start_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="🚀 Iniciar")]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Crear trato", callback_data="deal:new")],
-            [InlineKeyboardButton(text="Administradores", callback_data="admins:list")],
-            [InlineKeyboardButton(text="Mis tratos", callback_data="deals:mine")],
+            [InlineKeyboardButton(text="🤝 Crear trato", callback_data="deal:new")],
+            [InlineKeyboardButton(text="🛡️ Administradores", callback_data="admins:list")],
+            [InlineKeyboardButton(text="📋 Mis tratos", callback_data="deals:mine")],
         ]
     )
 
@@ -214,17 +227,17 @@ def admins_kb(prefix: str = "admins:info") -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for idx, admin in enumerate(ADMINS):
         label = admin.get("name") or f"Admin {idx + 1}"
-        rows.append([InlineKeyboardButton(text=label, callback_data=f"{prefix}:{idx}")])
-    rows.append([InlineKeyboardButton(text="Volver", callback_data="menu:main")])
+        rows.append([InlineKeyboardButton(text=f"🛡️ {label}", callback_data=f"{prefix}:{idx}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Volver", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def role_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Soy comprador", callback_data="deal:role:buyer")],
-            [InlineKeyboardButton(text="Soy vendedor", callback_data="deal:role:seller")],
-            [InlineKeyboardButton(text="Menú principal", callback_data="menu:main")],
+            [InlineKeyboardButton(text="🛒 Soy comprador", callback_data="deal:role:buyer")],
+            [InlineKeyboardButton(text="🏷️ Soy vendedor", callback_data="deal:role:seller")],
+            [InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")],
         ]
     )
 
@@ -235,12 +248,12 @@ def counterparty_kb(role: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"Buscar {target}",
+                    text=f"🔎 Buscar {target}",
                     switch_inline_query_current_chat="",
                 )
             ],
-            [InlineKeyboardButton(text="Cancelar", callback_data="menu:main")],
-            [InlineKeyboardButton(text="Menú principal", callback_data="menu:main")],
+            [InlineKeyboardButton(text="❌ Cancelar", callback_data="menu:main")],
+            [InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")],
         ]
     )
 
@@ -249,7 +262,7 @@ def amount_prompt_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="❌ Cancelar", callback_data="menu:main")],
-            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+            [InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")],
         ]
     )
 
@@ -258,7 +271,7 @@ def confirm_amount_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="✅ Confirmar y enviar trato", callback_data="deal:confirm")],
-            [InlineKeyboardButton(text="➡️ Corregir monto", callback_data="deal:edit_amount")],
+            [InlineKeyboardButton(text="✏️ Corregir monto", callback_data="deal:edit_amount")],
             [InlineKeyboardButton(text="❌ Cancelar y volver", callback_data="menu:main")],
         ]
     )
@@ -267,9 +280,9 @@ def confirm_amount_kb() -> InlineKeyboardMarkup:
 def sent_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="➡️ Ver solicitud", callback_data=f"deal:view:{deal_id}")],
-            [InlineKeyboardButton(text="➡️ Mis tratos", callback_data="deals:mine")],
-            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+            [InlineKeyboardButton(text="🔎 Ver solicitud", callback_data=f"deal:view:{deal_id}")],
+            [InlineKeyboardButton(text="📋 Mis tratos", callback_data="deals:mine")],
+            [InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")],
         ]
     )
 
@@ -309,10 +322,10 @@ def ready_room_kb(
         [InlineKeyboardButton(text="🟢 Unirme al grupo", url=room_link)],
     ]
     if include_share:
-        rows.append([InlineKeyboardButton(text=f"➡️ Compartir link al {target}", url=share_url)])
+        rows.append([InlineKeyboardButton(text=f"📤 Compartir link al {target}", url=share_url)])
     if bot_username:
-        rows.append([InlineKeyboardButton(text="➡️ Link del trato en bot", url=deal_link)])
-    rows.append([InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")])
+        rows.append([InlineKeyboardButton(text="🔗 Link del trato en bot", url=deal_link)])
+    rows.append([InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -332,7 +345,7 @@ def rate_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="👍 Bueno", callback_data=f"deal:rate_set:{deal_id}:BUENO"),
                 InlineKeyboardButton(text="👎 Malo", callback_data=f"deal:rate_set:{deal_id}:MAL"),
             ],
-            [InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")],
+            [InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")],
         ]
     )
 
@@ -340,7 +353,7 @@ def rate_deal_kb(deal_id: int) -> InlineKeyboardMarkup:
 def rating_note_kb(deal_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Omitir nota", callback_data=f"deal:rate_skip:{deal_id}")],
+            [InlineKeyboardButton(text="⏭️ Omitir nota", callback_data=f"deal:rate_skip:{deal_id}")],
         ]
     )
 
@@ -348,10 +361,10 @@ def rating_note_kb(deal_id: int) -> InlineKeyboardMarkup:
 def fee_table_text() -> str:
     return (
         "💲 <b>Tabla de cobros del administrador seleccionado</b>\n\n"
-        "$1-599 → $30\n"
-        "$600-999 → $50\n"
-        "Desde $1,000 → 5%\n\n"
-        "<b>Ingresa el monto del trato en pesos enteros (ejemplo: 4000).</b>\n"
+        "• $1–599 → <b>$30</b>\n"
+        "• $600–999 → <b>$50</b>\n"
+        "• Desde $1,000 → <b>5%</b>\n\n"
+        "✍️ <b>Ingresa el monto del trato en pesos enteros</b> (ejemplo: <code>4000</code>).\n"
         "<i>La comisión indicada se sumará al monto de tu trato.</i>"
     )
 
@@ -379,7 +392,7 @@ async def close_deal(
 
     deal_id, note = parse_deal_command(message.text or "")
     if deal_id is None:
-        await message.answer(f"Uso: /{command_name} <id_trato> [motivo o comentario]")
+        await message.answer(f"⚠️ Uso: /{command_name} <id_trato> [motivo o comentario]")
         return
 
     with sqlite3.connect(DB_PATH) as conn:
@@ -388,7 +401,7 @@ async def close_deal(
             (deal_id,),
         ).fetchone()
         if not row:
-            await message.answer(f"No existe el trato #{deal_id}.")
+            await message.answer(f"⚠️ No existe el trato #{deal_id}.")
             return
 
         conn.execute(
@@ -402,11 +415,12 @@ async def close_deal(
         conn.commit()
 
     _, _, creator_u, counterparty, amount = row
-    note_line = f"\n• Nota: {html.escape(note)}" if note else ""
+    badge = "👍" if outcome == "BUENO" else "👎"
+    note_line = f"\n• 📝 Nota: {html.escape(note)}" if note else ""
     await message.answer(
-        f"<b>Trato #{deal_id} cerrado como {outcome}</b>\n"
-        f"• Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
-        f"• Monto: {html.escape(str(amount))}"
+        f"{badge} <b>Trato #{deal_id} cerrado como {outcome}</b>\n"
+        f"• 👥 Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
+        f"• 💰 Monto: {html.escape(str(amount))}"
         f"{note_line}",
         parse_mode="HTML",
     )
@@ -422,7 +436,7 @@ async def cmd_info(message: Message) -> None:
 
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Uso: /info @usuario")
+        await message.answer("ℹ️ Uso: /info @usuario")
         return
 
     target = parts[1].strip()
@@ -443,7 +457,7 @@ async def cmd_info(message: Message) -> None:
 
     if not rows:
         await message.answer(
-            f"<b>Historial de {target_safe}</b>\nSin tratos registrados todavía.",
+            f"📊 <b>Historial de {target_safe}</b>\n📭 Sin tratos registrados todavía.",
             parse_mode="HTML",
         )
         return
@@ -455,11 +469,11 @@ async def cmd_info(message: Message) -> None:
     )
 
     lines = [
-        f"<b>Historial de {target_safe}</b>",
-        f"Total: <b>{len(rows)}</b> | Buenos: <b>{buenos}</b> | Malos: <b>{malos}</b> | Activos: <b>{pendientes}</b>\n",
+        f"📊 <b>Historial de {target_safe}</b>",
+        f"Total: <b>{len(rows)}</b> | 👍 Buenos: <b>{buenos}</b> | 👎 Malos: <b>{malos}</b> | ⏳ Activos: <b>{pendientes}</b>\n",
     ]
     for deal_id, counterparty, creator_username, amount, admin_name, status, note in rows[:10]:
-        note_txt = f" ({html.escape(str(note))})" if note else ""
+        note_txt = f" (📝 {html.escape(str(note))})" if note else ""
         lines.append(
             f"• <b>#{deal_id}</b> | {html.escape(str(amount))} | "
             f"<b>{html.escape(str(status))}</b>{note_txt}"
@@ -483,12 +497,12 @@ async def cmd_vincular(message: Message) -> None:
     if not message.from_user or not is_admin_user(message.from_user.id):
         return
     if message.chat.type == "private":
-        await message.answer("Usa /vincular <id_trato> dentro del grupo del trato.")
+        await message.answer("ℹ️ Usa /vincular <id_trato> dentro del grupo del trato.")
         return
 
     deal_id, _ = parse_deal_command(message.text or "")
     if deal_id is None:
-        await message.answer("Uso: /vincular <id_trato>")
+        await message.answer("ℹ️ Uso: /vincular <id_trato>")
         return
 
     with sqlite3.connect(DB_PATH) as conn:
@@ -498,9 +512,9 @@ async def cmd_vincular(message: Message) -> None:
         )
         conn.commit()
     if cur.rowcount == 0:
-        await message.answer(f"No existe el trato #{deal_id}.")
+        await message.answer(f"⚠️ No existe el trato #{deal_id}.")
     else:
-        await message.answer(f"Grupo vinculado al trato #{deal_id}.")
+        await message.answer(f"🔗 Grupo vinculado al trato #{deal_id}.")
 
 
 @dp.message(Command("pendientes"))
@@ -522,29 +536,27 @@ async def cmd_pendientes(message: Message) -> None:
         ).fetchall()
 
     if not rows:
-        await message.answer("No hay tratos pendientes.")
+        await message.answer("✅ No hay tratos pendientes.")
         return
 
-    lines = ["<b>Tratos pendientes</b>"]
+    lines = ["⏳ <b>Tratos pendientes</b>"]
     for deal_id, creator_u, counterparty, amount, status in rows:
         lines.append(
             f"• #{deal_id}: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))} "
             f"({html.escape(str(amount))}) [{html.escape(str(status))}]"
         )
-    lines.append("\nCierra con /bueno <id> [nota] o /mal <id> [nota]")
+    lines.append("\n💡 Cierra con /bueno <id> [nota] o /mal <id> [nota]")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
-@dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+async def run_start_flow(message: Message, state: FSMContext, bot: Bot, raw_arg: str = "") -> None:
     if not is_private_chat(message.chat.type):
         return
     register_user(message.from_user)
     await state.clear()
 
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) == 2 and parts[1].startswith("trato_"):
-        raw_id = parts[1].replace("trato_", "").strip()
+    if raw_arg.startswith("trato_"):
+        raw_id = raw_arg.replace("trato_", "").strip()
         if raw_id.isdigit():
             deal_id = int(raw_id)
             with sqlite3.connect(DB_PATH) as conn:
@@ -571,16 +583,32 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
                         await message.answer(
                             f"⏳ <b>Trato #{deal_id}</b>\n"
                             "Ya quedaste registrado como contraparte. El administrador aún está preparando el enlace del grupo.",
+                            reply_markup=sticky_start_kb(),
                             parse_mode="HTML",
                         )
                     return
 
     text = (
-        "<b>GRUPO TRATOS</b>\n"
+        "🛡️ <b>GRUPO TRATOS</b>\n"
         "Registro y mediación de tratos con administradores.\n"
         "Selecciona una opción:"
     )
-    await message.answer(text, reply_markup=main_menu_kb(), parse_mode="HTML")
+    await message.answer(text, reply_markup=sticky_start_kb(), parse_mode="HTML")
+    await message.answer("👇 <b>Menú principal</b>", reply_markup=main_menu_kb(), parse_mode="HTML")
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    raw_arg = parts[1].strip() if len(parts) == 2 else ""
+    await run_start_flow(message, state, bot, raw_arg=raw_arg)
+
+
+@dp.message(F.text.in_({"🚀 Iniciar", "Iniciar", "iniciar"}))
+async def msg_sticky_start(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not is_private_chat(message.chat.type):
+        return
+    await run_start_flow(message, state, bot, raw_arg="")
 
 
 @dp.callback_query(F.data == "menu:main")
@@ -590,7 +618,7 @@ async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     await callback.message.edit_text(
-        "<b>GRUPO TRATOS</b>\nSelecciona una opción:",
+        "🛡️ <b>GRUPO TRATOS</b>\nSelecciona una opción:",
         reply_markup=main_menu_kb(),
         parse_mode="HTML",
     )
@@ -602,7 +630,7 @@ async def cb_admins_list(callback: CallbackQuery) -> None:
     if not callback.message or not is_private_chat(callback.message.chat.type):
         await callback.answer()
         return
-    lines = ["<b>Administradores disponibles</b>"]
+    lines = ["🛡️ <b>Administradores disponibles</b>"]
     for admin in ADMINS:
         uname = f" (@{admin['username']})" if admin.get("username") else ""
         lines.append(f"• {html.escape(str(admin.get('name', 'Admin')))}{html.escape(uname)}")
@@ -623,10 +651,10 @@ async def cb_admin_info(callback: CallbackQuery) -> None:
     admin = ADMINS[idx] if 0 <= idx < len(ADMINS) else {}
     uname = f"@{admin['username']}" if admin.get("username") else "Sin @usuario"
     await callback.message.edit_text(
-        f"<b>Administrador:</b> {html.escape(str(admin.get('name', 'Admin')))}\n"
-        f"<b>Usuario:</b> {html.escape(uname)}",
+        f"🛡️ <b>Administrador:</b> {html.escape(str(admin.get('name', 'Admin')))}\n"
+        f"👤 <b>Usuario:</b> {html.escape(uname)}",
         reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="Volver", callback_data="admins:list")]]
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="admins:list")]]
         ),
         parse_mode="HTML",
     )
@@ -640,7 +668,7 @@ async def cb_deal_new(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     await callback.message.edit_text(
-        "¿Eres comprador o vendedor en este trato?",
+        "🤝 ¿Eres comprador o vendedor en este trato?",
         reply_markup=role_kb(),
     )
     await callback.answer()
@@ -656,7 +684,7 @@ async def cb_deal_role(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(DealStates.waiting_counterparty)
     await state.update_data(role=role)
     await callback.message.edit_text(
-        f"¿A quién quieres agregar como {target}? Envía su @usuario o ID.",
+        f"👤 ¿A quién quieres agregar como {target}? Envía su @usuario o ID.",
         reply_markup=counterparty_kb(role),
     )
     await callback.answer()
@@ -668,7 +696,7 @@ async def msg_counterparty(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(counterparty=message.text.strip())
     await message.answer(
-        "Selecciona al administrador del trato:",
+        "🛡️ Selecciona al administrador del trato:",
         reply_markup=admins_kb(prefix="deal:admin"),
     )
 
@@ -710,7 +738,7 @@ async def msg_amount(message: Message, state: FSMContext) -> None:
         return
     raw = message.text.strip().replace("$", "").replace(",", "")
     if not raw.isdigit() or int(raw) <= 0:
-        await message.answer("Ingresa solo el monto en pesos enteros positivos (ejemplo: 4000).")
+        await message.answer("⚠️ Ingresa solo el monto en pesos enteros positivos (ejemplo: 4000).")
         return
 
     amount_mxn = int(raw)
@@ -724,9 +752,9 @@ async def msg_amount(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         f"💲 <b>Revisa el monto antes de enviar el trato.</b>\n\n"
-        f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
-        f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
-        f"<b>Total a transferir:</b> ${total_mxn:,} MXN",
+        f"• <b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
+        f"• <b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
+        f"• <b>Total a transferir:</b> ${total_mxn:,} MXN",
         reply_markup=confirm_amount_kb(),
         parse_mode="HTML",
     )
@@ -785,9 +813,9 @@ async def cb_deal_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) 
     await callback.message.edit_text(
         f"💲 <b>Trato #{deal_id} · Solicitud enviada al administrador ({html.escape(admin_name)}).</b> "
         f"Te avisaré cuando la acepte y prepare el grupo. Puedes verla en 📋 <b>Mis tratos</b>.\n\n"
-        f"<b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
-        f"<b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
-        f"<b>Total a transferir:</b> ${total_mxn:,} MXN",
+        f"• <b>Importe del trato:</b> ${amount_mxn:,} MXN\n"
+        f"• <b>{fee_label}:</b> +${fee_mxn:,} MXN\n"
+        f"• <b>Total a transferir:</b> ${total_mxn:,} MXN",
         reply_markup=sent_deal_kb(deal_id),
         parse_mode="HTML",
     )
@@ -847,9 +875,9 @@ async def cb_admin_accept(callback: CallbackQuery, state: FSMContext) -> None:
 
     prompt = (
         f"✅ <b>Trato #{deal_id} aceptado.</b>\n"
-        f"Partes: {html.escape(str(counterparty))}\n\n"
-        "Crea el grupo y <b>envíame aquí el enlace de invitación</b> (ej. <code>https://t.me/+...</code>).\n"
-        "Hasta que envíes el link no avisaré al comprador ni al vendedor."
+        f"• 👥 Partes: {html.escape(str(counterparty))}\n\n"
+        "🔗 Crea el grupo y <b>envíame aquí el enlace de invitación</b> (ej. <code>https://t.me/+...</code>).\n"
+        "⏳ Hasta que envíes el link no avisaré al comprador ni al vendedor."
     )
     if callback.message and is_private_chat(callback.message.chat.type):
         await callback.message.edit_text(
@@ -877,7 +905,7 @@ async def cb_admin_cancel_link(callback: CallbackQuery, state: FSMContext) -> No
         await state.clear()
     if callback.message:
         await callback.message.edit_text(
-            f"⏸ <b>Trato #{deal_id}</b> · Envío de enlace pausado. "
+            f"⏸️ <b>Trato #{deal_id}</b> · Envío de enlace pausado. "
             "Cuando quieras enviarlo, usa /pendientes o vuelve a aceptar.",
             parse_mode="HTML",
         )
@@ -900,7 +928,7 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
     room_link = extract_invite_link(message.text)
     if not room_link:
         await message.answer(
-            "Envía un enlace válido de Telegram (ejemplo: <code>https://t.me/+abcdef...</code>).",
+            "⚠️ Envía un enlace válido de Telegram (ejemplo: <code>https://t.me/+abcdef...</code>).",
             parse_mode="HTML",
         )
         return
@@ -912,7 +940,7 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
         ).fetchone()
         if not row:
             await state.clear()
-            await message.answer(f"No se encontró el trato #{deal_id}.")
+            await message.answer(f"⚠️ No se encontró el trato #{deal_id}.")
             return
         conn.execute(
             "UPDATE deals SET room_invite_link = ?, status = 'ACEPTADO' WHERE id = ?",
@@ -979,8 +1007,8 @@ async def msg_room_link(message: Message, state: FSMContext, bot: Bot) -> None:
 
     await message.answer(
         f"✅ <b>Enlace guardado para el trato #{deal_id}.</b>\n"
-        f"• Creador notificado: {'Sí' if sent_to_creator else 'No (no inició el bot)'}\n"
-        f"• Contraparte ({html.escape(str(counterparty))}) notificada: {'Sí' if sent_to_cp else 'No (compártele el link)'}",
+        f"• 👤 Creador notificado: {'Sí' if sent_to_creator else 'No (no inició el bot)'}\n"
+        f"• 👥 Contraparte ({html.escape(str(counterparty))}) notificada: {'Sí' if sent_to_cp else 'No (compártele el link)'}",
         reply_markup=admin_kb,
         parse_mode="HTML",
     )
@@ -1004,9 +1032,9 @@ async def cb_deal_rate(callback: CallbackQuery) -> None:
     _, creator_u, counterparty, amount, status = row
     text = (
         f"⭐ <b>Calificar Trato #{deal_id}</b>\n"
-        f"• Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
-        f"• Monto: {html.escape(str(amount))}\n"
-        f"• Estado actual: <b>{html.escape(str(status))}</b>\n\n"
+        f"• 👥 Partes: {html.escape(str(creator_u))} ↔ {html.escape(str(counterparty))}\n"
+        f"• 💰 Monto: {html.escape(str(amount))}\n"
+        f"• 📌 Estado actual: <b>{html.escape(str(status))}</b>\n\n"
         "Elige cómo cerró este trato:"
     )
     if callback.message:
@@ -1040,10 +1068,11 @@ async def cb_deal_rate_set(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(DealStates.waiting_rating_note)
     await state.update_data(rating_deal_id=deal_id, rating_outcome=outcome)
 
+    badge = "👍" if outcome == "BUENO" else "👎"
     if callback.message:
         await callback.message.edit_text(
-            f"✅ <b>Trato #{deal_id} marcado como {outcome}.</b>\n"
-            "Escribe una nota corta para el historial (ej. <i>entrega ok</i>) o pulsa <b>Omitir nota</b>.",
+            f"{badge} <b>Trato #{deal_id} marcado como {outcome}.</b>\n"
+            "📝 Escribe una nota corta para el historial (ej. <i>entrega ok</i>) o pulsa <b>⏭️ Omitir nota</b>.",
             reply_markup=rating_note_kb(deal_id),
             parse_mode="HTML",
         )
@@ -1088,9 +1117,10 @@ async def msg_rating_note(message: Message, state: FSMContext) -> None:
         )
         conn.commit()
 
+    badge = "👍" if outcome == "BUENO" else "👎"
     await message.answer(
-        f"📌 <b>Trato #{deal_id} ({outcome}) actualizado en el historial.</b>\n"
-        f"Nota: {html.escape(note)}",
+        f"{badge} <b>Trato #{deal_id} ({outcome}) actualizado en el historial.</b>\n"
+        f"📝 Nota: {html.escape(note)}",
         reply_markup=main_menu_kb(),
         parse_mode="HTML",
     )
@@ -1172,19 +1202,19 @@ async def cb_deal_view(callback: CallbackQuery, bot: Bot) -> None:
         )
         await callback.message.edit_text(
             f"🟢 <b>Trato #{deal_id} · Grupo listo</b>\n\n"
-            f"<b>Estado:</b> {html.escape(str(status))}\n"
-            f"<b>Contraparte:</b> {html.escape(str(counterparty))}",
+            f"• 📌 <b>Estado:</b> {html.escape(str(status))}\n"
+            f"• 👤 <b>Contraparte:</b> {html.escape(str(counterparty))}",
             reply_markup=kb,
             parse_mode="HTML",
         )
     else:
         await callback.message.edit_text(
             f"⏳ <b>Trato #{deal_id}</b>\n\n"
-            f"<b>Estado:</b> {html.escape(str(status))}\n"
-            f"<b>Contraparte:</b> {html.escape(str(counterparty))}\n"
+            f"• 📌 <b>Estado:</b> {html.escape(str(status))}\n"
+            f"• 👤 <b>Contraparte:</b> {html.escape(str(counterparty))}\n"
             "Esperando que el administrador envíe el enlace del grupo.",
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="➡️ Menú principal", callback_data="menu:main")]]
+                inline_keyboard=[[InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")]]
             ),
             parse_mode="HTML",
         )
@@ -1210,13 +1240,13 @@ async def cb_deals_mine(callback: CallbackQuery) -> None:
         ).fetchall()
 
     if not rows:
-        text = "<b>Mis tratos</b>\nNo tienes tratos registrados todavía."
+        text = "📋 <b>Mis tratos</b>\n📭 No tienes tratos registrados todavía."
     else:
-        lines = ["<b>Mis tratos (últimos 10)</b>"]
+        lines = ["📋 <b>Mis tratos (últimos 10)</b>"]
         for deal_id, counterparty, amount, admin_name, status, note in rows:
-            note_txt = f" ({html.escape(str(note))})" if note else ""
+            note_txt = f" (📝 {html.escape(str(note))})" if note else ""
             lines.append(
-                f"#{deal_id} | {html.escape(str(counterparty))} | "
+                f"• #{deal_id} | {html.escape(str(counterparty))} | "
                 f"{html.escape(str(amount))} | <b>{html.escape(str(status))}</b>{note_txt}"
             )
         text = "\n".join(lines)
@@ -1224,7 +1254,7 @@ async def cb_deals_mine(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         text,
         reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="Volver", callback_data="menu:main")]]
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Volver", callback_data="menu:main")]]
         ),
         parse_mode="HTML",
     )
@@ -1239,15 +1269,31 @@ async def inline_search_user(query: InlineQuery) -> None:
         return
     result = InlineQueryResultArticle(
         id="user_match",
-        title=f"Seleccionar @{q}",
+        title=f"👤 Seleccionar @{q}",
         description="Insertar usuario en el trato",
         input_message_content=InputTextMessageContent(message_text=f"@{q}"),
     )
     await query.answer([result], cache_time=1)
 
 
+async def configure_commands(bot: Bot) -> None:
+    private_cmds = [BotCommand(command="start", description="Iniciar")]
+    await bot.set_my_commands(private_cmds, scope=BotCommandScopeDefault())
+
+    if ALLOWED_CHAT_ID is not None:
+        group_cmds = [BotCommand(command="info", description="Historial de @usuario")]
+        try:
+            await bot.set_my_commands(
+                group_cmds,
+                scope=BotCommandScopeChat(chat_id=ALLOWED_CHAT_ID),
+            )
+        except Exception:
+            pass
+
+
 async def on_startup(bot: Bot) -> None:
     init_db()
+    await configure_commands(bot)
     if WEBHOOK_DOMAIN:
         url = f"https://{WEBHOOK_DOMAIN}/webhook"
         await bot.set_webhook(url=url, secret_token=WEBHOOK_SECRET)
