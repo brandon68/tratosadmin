@@ -314,7 +314,6 @@ def ready_room_kb(
     include_share: bool = True,
 ) -> InlineKeyboardMarkup:
     target = "vendedor" if role == "buyer" else "comprador"
-    deal_link = f"https://t.me/{bot_username}?start=trato_{deal_id}" if bot_username else room_link
     share_text = quote(f"Únete al trato #{deal_id} aquí: {room_link}")
     share_url = f"https://t.me/share/url?url={quote(room_link)}&text={share_text}"
 
@@ -323,8 +322,6 @@ def ready_room_kb(
     ]
     if include_share:
         rows.append([InlineKeyboardButton(text=f"📤 Compartir link al {target}", url=share_url)])
-    if bot_username:
-        rows.append([InlineKeyboardButton(text="🔗 Link del trato en bot", url=deal_link)])
     rows.append([InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
