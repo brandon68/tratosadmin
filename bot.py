@@ -313,17 +313,28 @@ def ready_room_kb(
     bot_username: str,
     include_share: bool = True,
 ) -> InlineKeyboardMarkup:
-    target = "vendedor" if role == "buyer" else "comprador"
-    share_text = quote(f"Únete al trato #{deal_id} aquí: {room_link}")
-    share_url = f"https://t.me/share/url?url={quote(room_link)}&text={share_text}"
+  target = "vendedor" if role == "buyer" else "comprador"
+  bot_mention = f"@{bot_username}" if bot_username else "el bot"
+  share_text = quote(
+      f"Únete al trato #{deal_id} aquí:\n\n"
+      f"Te recomiendo también registrarte en {bot_mention} "
+      "para facilitar futuros tratos y que el bot te avise en automático."
+  )
+  share_url = f"https://t.me/share/url?url={quote(room_link)}&text={share_text}"
 
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="🟢 Unirme al grupo", url=room_link)],
-    ]
-    if include_share:
-        rows.append([InlineKeyboardButton(text=f"📤 Compartir link al {target}", url=share_url)])
-    rows.append([InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+  rows: list[list[InlineKeyboardButton]] = [
+      [InlineKeyboardButton(text="🟢 Unirme al grupo", url=room_link)],
+  ]
+  if include_share:
+    rows.append([
+        InlineKeyboardButton(
+            text=f"📤 Compartir link al {target}", url=share_url
+        )
+    ])
+  rows.append([
+      InlineKeyboardButton(text="🏠 Menú principal", callback_data="menu:main")
+  ])
+  return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def admin_room_kb(deal_id: int, role: str, room_link: str, bot_username: str) -> InlineKeyboardMarkup:
